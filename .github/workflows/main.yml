@@ -1,0 +1,254 @@
+name: Build Music Tuner
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/main.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Prepare Android SDK and NDK
+        run: |
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ndk="$sdk/ndk/27.2.12479018"
+          packages=()
+          [[ -f "$sdk/platforms/android-35/android.jar" ]] || packages+=('platforms;android-35')
+          [[ -x "$sdk/build-tools/35.0.0/aapt2" ]] || packages+=('build-tools;35.0.0')
+          [[ -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android23-clang" ]] || packages+=('ndk;27.2.12479018')
+          if ((${#packages[@]})); then
+            manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+            if [[ ! -x "$manager" ]]; then
+              manager="$(find "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f -executable | sort -V | tail -n 1)"
+            fi
+            test -x "$manager"
+            "$manager" --sdk_root="$sdk" --install "${packages[@]}"
+          fi
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\nNDK_PATH=%s\nPROJECT=%s/music-tuner\nNATIVE=%s/music-tuner-native\n' "$sdk" "$sdk" "$ndk" "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Generate Android project
+        run: |
+          mkdir -p "$PROJECT/app/src/main/java/ir/musictuner" "$PROJECT/app/src/main/jniLibs/arm64-v8a"
+          cd "$PROJECT"
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'MusicTuner'
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'ir.musictuner'
+            compileSdk 35
+            defaultConfig {
+              applicationId 'ir.musictuner.binauralsubliminal'
+              minSdk 23
+              targetSdk 34
+              versionCode 3
+              versionName '3.0'
+              ndk { abiFilters 'arm64-v8a' }
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+            packaging {
+              jniLibs {
+                useLegacyPackaging = true
+                keepDebugSymbols += ['**/libffmpeg_exec.so']
+              }
+            }
+          }
+          tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-feature android:name="android.hardware.microphone" android:required="false"/>
+            <application android:allowBackup="false" android:extractNativeLibs="true" android:supportsRtl="true" android:label="کوک آهنگ" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:screenOrientation="portrait" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/ir/musictuner/MainActivity.java <<'EOF'
+          package ir.musictuner;
+          import android.Manifest;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.media.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.OpenableColumns;
+          import android.view.View;
+          import android.widget.*;
+          import java.io.*;
+          import java.util.*;
+          import java.util.concurrent.*;
+
+          public final class MainActivity extends Activity {
+            static final int SONG=1, VOICE=2, BINAURAL=3, SAVE=4, SAVE_VOICE=5, MIC=6;
+            static final int[] RATES={8000,16000,22050,24000,32000,44100,48000};
+            static final int[] BITS={32,64,96,128,160,192,224,256,320};
+            final ExecutorService worker=Executors.newSingleThreadExecutor();
+            final Object lock=new Object();
+            volatile boolean closed;
+            boolean busy;
+            int pending;
+            Process process;
+            MediaPlayer player;
+            MediaRecorder recorder;
+            File dir, recording, capture, tuned;
+            double tunedTarget;
+            Clip song, voice, binaural, output;
+            String resultNotes="";
+            LinearLayout root, panel;
+            TextView songInfo, voiceInfo, binInfo, refInfo, recordingInfo, outputInfo, status;
+            EditText sourceHz, destHz, targetHz;
+            CheckBox rateOnly, mixVoice, mixBin;
+            Spinner rates, formats, bits;
+            SeekBar binGain, voiceGain;
+            interface Work<T>{T run() throws Exception;}
+            interface Done<T>{void accept(T value);}
+            static final class Clip {
+              final File file; final String name; final int rate; final long ms; final double pitch;
+              Clip(File f,String n,int r,long m,double p){file=f;name=n;rate=r;ms=m;pitch=p;}
+            }
+            @Override public void onCreate(Bundle state){
+              super.onCreate(state);
+              try { dir=File.createTempFile("studio-",".dir",getCacheDir()); if(!dir.delete() || !dir.mkdir()) throw new IOException(); }
+              catch(IOException e){ TextView t=new TextView(this); t.setText("فضای موقت ایجاد نشد."); setContentView(t); return; }
+              ScrollView s=new ScrollView(this); root=new LinearLayout(this); root.setOrientation(1);
+              root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL); root.setPadding(20,20,20,30);
+              root.setBackgroundColor(0xff081e20); s.setFillViewport(true); s.addView(root); setContentView(s);
+              getWindow().setStatusBarColor(0xff081e20);
+              section("انتخاب فایل آهنگ"); button("انتخاب آهنگ",()->pick(SONG)); songInfo=text("آهنگی انتخاب نشده است.");
+              button("انتخاب فایل پیام صوتی",()->pick(VOICE)); voiceInfo=text("پیامی انتخاب نشده است.");
+              section("کوک آهنگ"); refInfo=text("کوک تخمینی مبدأ: نامشخص");
+              sourceHz=field("کوک مرجع دستی (هرتز)","440"); destHz=field("کوک مقصد (هرتز؛ تا ۱۰٬۰۰۰)","432");
+              rateOnly=check("فقط تغییر نرخ نمونه‌برداری (بدون افزودنی و تغییر کوک)");
+              text("نرخ نمونه‌برداری در حالت فقط نرخ"); rates=spinner(RATES,6);
+              section("افزودنی‌ها"); mixBin=check("ترکیب فایل باینورال استریو با آهنگ");
+              button("انتخاب فایل باینورال آماده",()->pick(BINAURAL)); binInfo=text("فایلی انتخاب نشده است.");
+              binGain=slider("بلندی فایل باینورال",20,4);
+              button("پخش فایل باینورال",()->{if(binaural!=null) play(binaural.file);});
+              mixVoice=check("ترکیب پیام صوتی با آهنگ"); voiceGain=slider("بلندی پیام صوتی",20,8);
+              section("ضبط و کوک مستقل پیام صوتی"); targetHz=field("زیروبمی مقصد گفتار (۵۰ تا ۶۰۰ هرتز)","180");
+              button("ضبط / ضبط دوباره",this::requestRecording); button("توقف ضبط و پخش اصل",this::stopRecording);
+              button("پخش اصل",()->play(recording)); button("پیش‌شنوی صدای تغییر‌یافته",()->tune(false));
+              button("ذخیرهٔ WAV و استفاده",()->tune(true)); recordingInfo=text("ضبطی وجود ندارد.");
+              section("خروجی"); formats=spinner(new String[]{"WAV","MP3"},0); text("نرخ بیت MP3 (کیلوبیت‌برثانیه)"); bits=spinner(BITS,4);
+              button("ساخت خروجی",this::render); button("پخش خروجی",()->{if(output!=null)play(output.file);});
+              button("ذخیرهٔ خروجی",()->{if(output!=null)save(SAVE,output.name);});
+              outputInfo=text("خروجی ساخته نشده است."); status=text("آماده");
+              button("خروج از برنامه",()->{if(!busy || recorder!=null)finish();else status.setText("منتظر پایان پردازش بمانید.");});
+            }
+            void section(String title){ panel=new LinearLayout(this); panel.setOrientation(1); panel.setPadding(18,12,18,18); panel.setBackgroundColor(0xff123438); LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2); lp.bottomMargin=16; root.addView(panel,lp); TextView heading=text(title); heading.setTextColor(0xff80ded2); heading.setTextSize(21); }
+            TextView text(String t){ TextView v=new TextView(this); v.setText(t); v.setTextColor(-1); v.setTextSize(16); panel.addView(v); return v; }
+            void button(String t,Runnable r){ Button b=new Button(this); b.setText(t); b.setAllCaps(false); b.setOnClickListener(v->{try{r.run();}catch(RuntimeException e){error(e);}}); panel.addView(b); }
+            EditText field(String t,String value){ text(t); EditText e=new EditText(this); e.setSingleLine(true); e.setTextDirection(View.TEXT_DIRECTION_LTR); e.setText(value); panel.addView(e); return e; }
+            CheckBox check(String t){ CheckBox c=new CheckBox(this); c.setText(t); panel.addView(c); return c; }
+            Spinner spinner(int[] values,int index){String[] a=new String[values.length]; for(int i=0;i<a.length;i++)a[i]=""+values[i];return spinner(a,index);}
+            Spinner spinner(String[] values,int index){Spinner s=new Spinner(this); ArrayAdapter<String> a=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,values); a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item); s.setAdapter(a);s.setSelection(index);panel.addView(s);return s;}
+            SeekBar slider(String label,int max,int start){TextView t=text(label+": "+start+"٪");SeekBar s=new SeekBar(this);s.setMax(max);s.setProgress(start);panel.addView(s);s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onProgressChanged(SeekBar a,int v,boolean u){t.setText(label+": "+v+"٪");} public void onStartTrackingTouch(SeekBar a){} public void onStopTrackingTouch(SeekBar a){}});return s;}
+            boolean idle(){return !busy && pending==0 && recorder==null && !closed;}
+            void error(Exception e){if(status!=null)status.setText("خطا: "+(e.getMessage()==null?e.getClass().getSimpleName():e.getMessage()));}
+            <T> void job(String message,Work<T> w,Done<T> d){if(!idle())return; releasePlayer();busy=true;status.setText(message);worker.execute(()->{try{T v=w.run();runOnUiThread(()->{if(!closed){busy=false;status.setText("آماده");try{d.accept(v);}catch(RuntimeException e){error(e);}}});}catch(Exception e){runOnUiThread(()->{if(!closed){busy=false;error(e);}});}});}
+            void pick(int code){if(!idle())return; Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("audio/*").addCategory(Intent.CATEGORY_OPENABLE);launch(i,code);}
+            void save(int code,String name){if(!idle())return; Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).setType(name.endsWith(".mp3")?"audio/mpeg":"audio/wav").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,name);launch(i,code);}
+            void launch(Intent i,int code){releasePlayer();pending=code;try{startActivityForResult(i,code);}catch(RuntimeException e){pending=0;throw e;}}
+            String name(Uri uri,String fallback){try(Cursor c=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(c!=null&&c.moveToFirst()&&!c.isNull(0))return c.getString(0);}catch(RuntimeException ignored){}return fallback;}
+            @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request!=pending)return;pending=0;Uri uri=data==null?null:data.getData();if(result!=RESULT_OK||uri==null)return;
+              if(request==SAVE||request==SAVE_VOICE){ final File f=request==SAVE?output.file:tuned;
+                job("در حال ذخیره…",()->{try(InputStream in=new FileInputStream(f);OutputStream out=getContentResolver().openOutputStream(uri,"wt")){transfer(in,out);}return inspect(f,name(uri,request==SAVE?output.name:"tuned-voice.wav"),0);},c->{if(request==SAVE){output=c;showOutput();}else{voice=c;mixVoice.setChecked(true);voiceInfo.setText(c.name+" — "+duration(c.ms));compare();}status.setText("ذخیره شد: "+c.name);});return;}
+              job("در حال بررسی فایل…",()->{File f=temp(".audio");try(InputStream in=getContentResolver().openInputStream(uri);OutputStream out=new FileOutputStream(f)){transfer(in,out);}if(f.length()==0)throw new IOException("فایل خالی است."); double p=0;if(request==SONG){try{p=estimate(f,true);}catch(IOException ignored){}}return inspect(f,name(uri,"فایل صوتی"),p);},c->{if(request==SONG){song=c;String p=c.pitch>0?hz(c.pitch)+" هرتز (تخمینی)":"نامشخص";songInfo.setText("نام: "+c.name+"\nکوک مبدأ: "+p+"\nنرخ ورودی: "+(c.rate>0?c.rate+" هرتز":"نامشخص")+"\nمدت: "+duration(c.ms));refInfo.setText("کوک تخمینی مبدأ: "+p);sourceHz.setText(c.pitch>0?hz(c.pitch):"440");}else if(request==VOICE){voice=c;voiceInfo.setText(c.name+" — "+duration(c.ms));}else{binaural=c;binInfo.setText(c.name+" — "+duration(c.ms));mixBin.setChecked(true);}if(request!=BINAURAL)compare();});
+            }
+            void compare(){if(song==null||voice==null)return;if(song.ms<=0||voice.ms<=0){status.setText("مدت یکی از فایل‌ها نامشخص است؛ مقایسه ممکن نیست.");return;}
+              if(voice.ms>song.ms+50)new AlertDialog.Builder(this).setTitle("پیام از آهنگ طولانی‌تر است").setMessage("اگر پیام را در خروجی فعال کنی، فقط تا پایان آهنگ شنیده می‌شود.").setPositiveButton("باشه",null).show();
+              else if(voice.ms+50<song.ms)status.setText("پیام کوتاه‌تر است و تا پایان آهنگ تکرار می‌شود.");}
+            Clip inspect(File f,String n,double pitch){int rate=0;long ms=0;MediaExtractor x=new MediaExtractor();try{x.setDataSource(f.getAbsolutePath());for(int j=0;j<x.getTrackCount();j++){MediaFormat m=x.getTrackFormat(j);String mime=m.getString(MediaFormat.KEY_MIME);if(mime!=null&&mime.startsWith("audio/")){if(m.containsKey(MediaFormat.KEY_SAMPLE_RATE))rate=m.getInteger(MediaFormat.KEY_SAMPLE_RATE);if(m.containsKey(MediaFormat.KEY_DURATION))ms=m.getLong(MediaFormat.KEY_DURATION)/1000;break;}}}catch(Exception ignored){}finally{x.release();}return new Clip(f,n,rate,ms,pitch);}
+            static String duration(long ms){if(ms<=0)return "نامشخص";long s=ms/1000;return String.format(Locale.ROOT,"%d:%02d",s/60,s%60);}
+            static String hz(double x){return String.format(Locale.ROOT,"%.2f",x);}
+            File temp(String suffix)throws IOException{return File.createTempFile("studio-",suffix,dir);}
+            void transfer(InputStream in,OutputStream out)throws IOException{if(in==null||out==null)throw new IOException("فایل باز نشد.");byte[] b=new byte[65536];int n;while(!closed&&(n=in.read(b))!=-1)out.write(b,0,n);if(closed)throw new IOException("لغو شد.");}
+            static double read(EditText field,double min,double max){StringBuilder b=new StringBuilder();for(char c:field.getText().toString().trim().toCharArray()){int d=Character.digit(c,10);b.append(d>=0?(char)('0'+d):(c=='٫'||c==','?'.':c));}try{double n=Double.parseDouble(b.toString());if(n>=min&&n<=max)return n;}catch(NumberFormatException ignored){}field.setError("مقدار خارج از محدوده است.");throw new IllegalArgumentException("عدد معتبر بین "+min+" و "+max+" وارد کنید.");}
+            void ff(String... options)throws IOException,InterruptedException{List<String> cmd=new ArrayList<>(Arrays.asList(new File(getApplicationInfo().nativeLibraryDir,"libffmpeg_exec.so").getAbsolutePath(),"-hide_banner","-loglevel","error","-nostdin","-y","-protocol_whitelist","file","-format_whitelist","aac,aiff,amr,ape,asf,au,avi,caf,flac,matroska,webm,mov,mp3,ogg,wav,wv,tta,ac3,eac3,dts,loas,mpc,mpc8,rm,mpeg,mpegts,oma"));Collections.addAll(cmd,options);File log=temp(".log");Process p=null;try{synchronized(lock){if(closed)throw new IOException("لغو شد.");p=new ProcessBuilder(cmd).directory(dir).redirectErrorStream(true).redirectOutput(log).start();process=p;}if(p.waitFor()!=0){try(RandomAccessFile r=new RandomAccessFile(log,"r")){r.seek(Math.max(0,r.length()-2000));byte[] b=new byte[(int)(r.length()-r.getFilePointer())];r.readFully(b);throw new IOException("پردازش صدا ناموفق بود. "+new String(b,java.nio.charset.StandardCharsets.UTF_8));}}}finally{if(p!=null)p.destroy();synchronized(lock){if(process==p)process=null;}log.delete();}}
+            double estimate(File f,boolean music)throws Exception{File raw=temp(".pcm");try{ff("-i",f.getAbsolutePath(),"-map","0:a:0","-t",music?"40":"45","-ac","1","-ar","8000","-f","s16le",raw.getAbsolutePath());List<Double> samples=new ArrayList<>();try(DataInputStream in=new DataInputStream(new BufferedInputStream(new FileInputStream(raw)))){double[] a=new double[480];double[] score=new double[161];while(!closed){try{double mean=0;for(int j=0;j<a.length;j++){a[j]=Short.reverseBytes(in.readShort());mean+=a[j];}mean/=a.length;double energy=0;for(int j=0;j<a.length;j++){a[j]-=mean;energy+=a[j]*a[j];}if(energy/a.length<9000)continue;for(int lag=15;lag<=160;lag++){double cross=0,x=0,y=0;for(int j=0;j<320;j++){double u=a[j],v=a[j+lag];cross+=u*v;x+=u*u;y+=v*v;}score[lag]=cross/Math.sqrt(Math.max(1,x*y));}int best=0;for(int k=16;k<160;k++)if(score[k]>=(music?.89:.78)&&score[k]>=score[k-1]&&score[k]>=score[k+1]){best=k;break;}if(best>0){double den=score[best-1]-2*score[best]+score[best+1];double correction=Math.abs(den)>1e-8?.5*(score[best-1]-score[best+1])/den:0;samples.add(8000.0/(best+correction));}}catch(EOFException end){break;}}}if(samples.size()<8)return 0;if(!music){Collections.sort(samples);return samples.get(samples.size()/2);}double x=0,y=0;Set<Integer> notes=new HashSet<>();for(double pitch:samples){double n=12*Math.log(pitch/440)/Math.log(2);notes.add((int)Math.round(n));x+=Math.cos(2*Math.PI*n);y+=Math.sin(2*Math.PI*n);}return notes.size()>=4&&Math.hypot(x,y)/samples.size()>=.72?440*Math.pow(2,Math.atan2(y,x)/(24*Math.PI)):0;}finally{raw.delete();}}
+            static String shift(double ratio){int shifted=(int)Math.round(48000*ratio);StringBuilder s=new StringBuilder("aresample=48000,asetrate="+shifted+",aresample=48000");double t=48000.0/shifted;while(t>2){s.append(",atempo=2");t/=2;}while(t<.5){s.append(",atempo=0.5");t*=2;}if(Math.abs(t-1)>1e-8)s.append(",atempo=").append(t);return s.toString();}
+            void requestRecording(){if(!idle())return;if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},MIC);return;}releasePlayer();MediaRecorder r=null;try{capture=temp(".m4a");r=new MediaRecorder();r.setAudioSource(MediaRecorder.AudioSource.MIC);r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);r.setOutputFile(capture.getAbsolutePath());r.prepare();r.start();recorder=r;recordingInfo.setText("در حال ضبط…");}catch(Exception e){if(r!=null)r.release();if(capture!=null)capture.delete();capture=null;error(e);}}
+            @Override public void onRequestPermissionsResult(int code,String[] p,int[] g){super.onRequestPermissionsResult(code,p,g);if(code==MIC&&status!=null)status.setText(g.length>0&&g[0]==PackageManager.PERMISSION_GRANTED?"مجوز داده شد؛ دوباره ضبط را بزنید.":"مجوز میکروفون داده نشد.");}
+            void stopRecording(){if(recorder==null)return;MediaRecorder r=recorder;recorder=null;try{r.stop();recording=capture;tuned=null;recordingInfo.setText("ضبط اصلی آماده است.");play(recording);}catch(RuntimeException e){if(capture!=null)capture.delete();recordingInfo.setText("ضبط کامل نشد؛ دوباره تلاش کنید.");error(e);}finally{r.release();capture=null;}}
+            void cancelRecording(){if(recorder!=null){try{recorder.release();}catch(RuntimeException ignored){}recorder=null;if(capture!=null)capture.delete();capture=null;if(recordingInfo!=null)recordingInfo.setText("ضبط با خروج از صفحه لغو شد.");}}
+            void tune(boolean store){if(!idle()||recording==null)return;double target=read(targetHz,50,600);if(tuned!=null&&Double.compare(tunedTarget,target)==0){if(store)save(SAVE_VOICE,"tuned-voice.wav");else play(tuned);return;}
+              if(store){status.setText("اول نسخهٔ تغییر‌یافته را پیش‌شنوی کنید.");return;} File original=recording;
+              job("در حال تخمین زیروبمی گفتار…",()->{double actual=estimate(original,false);if(actual<=0)throw new IOException("زیروبمی قابل تشخیص نیست. دوباره در محیط خلوت ضبط کنید.");double ratio=target/actual;if(ratio<.5||ratio>2)throw new IOException("تغییر بیش از یک اکتاو است؛ مقصد نزدیک‌تری انتخاب کنید. زیروبمی تخمینی: "+hz(actual));File f=temp(".wav");ff("-i",original.getAbsolutePath(),"-map","0:a:0","-af",shift(ratio),"-ar","48000","-c:a","pcm_s16le",f.getAbsolutePath());return inspect(f,"tuned-voice.wav",actual);},c->{tuned=c.file;tunedTarget=target;recordingInfo.setText("زیروبمی تخمینی: "+hz(c.pitch)+" ← مقصد: "+hz(target)+" هرتز");play(tuned);});}
+            void render(){if(!idle())return;if(song==null)throw new IllegalArgumentException("اول آهنگ را انتخاب کنید.");Clip input=song;boolean only=rateOnly.isChecked(), mp3=formats.getSelectedItemPosition()==1;int rate=only?RATES[rates.getSelectedItemPosition()]:48000, kb=BITS[bits.getSelectedItemPosition()];if(mp3&&kb>160&&rate<32000)throw new IllegalArgumentException("برای نرخ بیت بالاتر از ۱۶۰، نرخ نمونه‌برداری حداقل ۳۲٬۰۰۰ یا قالب WAV انتخاب کنید.");
+              boolean useV=!only&&mixVoice.isChecked()&&voiceGain.getProgress()>0,useB=!only&&mixBin.isChecked()&&binGain.getProgress()>0;Clip v=voice,b=binaural;if((useV&&v==null)||(useB&&b==null))throw new IllegalArgumentException("فایل افزودنی فعال را انتخاب کنید.");double dest=only?0:read(destHz,220,10000), src=only?0:read(sourceHz,220,10000);double vg=voiceGain.getProgress()/100.0,bg=binGain.getProgress()/100.0;String ext=mp3?"mp3":"wav";String base=input.name.replaceFirst("\\.[^.]+$","");String addons=useV&&useB?"پیام صوتی، باینورال":useV?"پیام صوتی":useB?"باینورال":"ندارد";
+              job("در حال ساخت خروجی…",()->{List<String> a=new ArrayList<>(Arrays.asList("-i",input.file.getAbsolutePath()));if(useV)Collections.addAll(a,"-stream_loop","-1","-i",v.file.getAbsolutePath());if(useB)Collections.addAll(a,"-stream_loop","-1","-i",b.file.getAbsolutePath());String filter=only?"aresample="+rate:shift(dest/src);int count=1+(useV?1:0)+(useB?1:0);
+                if(count==1)Collections.addAll(a,"-map","0:a:0","-af",filter);else{String stereo=",aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=";String graph="[0:a:0]"+filter+stereo+(.93-(useV?vg:0)-(useB?bg:0))+"[music];";String inputs="[music]";int i=1;if(useV){graph+="["+(i++)+":a:0]aresample=48000"+stereo+vg+"[voice];";inputs+="[voice]";}if(useB){graph+="["+i+":a:0]aresample=48000"+stereo+bg+"[bin];";inputs+="[bin]";}Collections.addAll(a,"-filter_complex",graph+inputs+"amix=inputs="+count+":duration=first:normalize=0:dropout_transition=0[out]","-map","[out]");}
+                Collections.addAll(a,"-ar",""+rate,"-map_metadata","-1");if(mp3)Collections.addAll(a,"-ac","2","-c:a","libmp3lame","-b:a",kb+"k");else Collections.addAll(a,"-c:a","pcm_s16le");File f=temp("."+ext);a.add(f.getAbsolutePath());ff(a.toArray(new String[0]));return inspect(f,base+"-tuned."+ext,dest);},c->{if(output!=null)output.file.delete();output=c;resultNotes="\nکوک مقصد: "+(only?"بدون تغییر":hz(dest)+" هرتز (تنظیم‌شده)")+"\nافزودنی‌ها ("+((useV?1:0)+(useB?1:0))+"): "+addons+(mp3?"\nنرخ بیت: "+kb+" کیلوبیت‌برثانیه":"");showOutput();});}
+            void showOutput(){outputInfo.setText("نام: "+output.name+"\nمدت: "+duration(output.ms)+"\nنرخ نمونه‌برداری: "+(output.rate>0?output.rate+" هرتز":"نامشخص")+resultNotes);}
+            void releasePlayer(){if(player!=null){player.release();player=null;}}
+            void play(File f){if(!idle()||f==null)return;releasePlayer();try{MediaPlayer p=new MediaPlayer();player=p;p.setDataSource(f.getAbsolutePath());p.setOnPreparedListener(q->{if(player==q)q.start();});p.setOnCompletionListener(q->{if(player==q)releasePlayer();});p.setOnErrorListener((q,w,e)->{if(player==q)releasePlayer();status.setText("پخش ممکن نیست.");return true;});p.prepareAsync();}catch(Exception e){releasePlayer();error(e);}}
+            @Override protected void onPause(){releasePlayer();cancelRecording();super.onPause();}
+            @Override protected void onDestroy(){closed=true;cancelRecording();releasePlayer();synchronized(lock){if(process!=null)process.destroy();}worker.execute(()->{if(dir!=null){File[] files=dir.listFiles();if(files!=null)for(File f:files)f.delete();dir.delete();}});worker.shutdown();super.onDestroy();}
+          }
+          EOF
+      - name: Build LAME and FFmpeg
+        run: |
+          mkdir -p "$NATIVE/src" "$NATIVE/notices/lame" "$NATIVE/notices/ffmpeg"
+          cd "$NATIVE/src"
+          curl -fL --retry 4 -o lame.tar.gz https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz
+          curl -fL --retry 4 -o ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
+          tar -xzf lame.tar.gz
+          tar -xJf ffmpeg.tar.xz
+          toolchain="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64"
+          bin="$toolchain/bin"
+          prefix="$NATIVE/lame"
+          cd lame-3.100
+          CC="$bin/aarch64-linux-android23-clang" AR="$bin/llvm-ar" NM="$bin/llvm-nm" RANLIB="$bin/llvm-ranlib" STRIP="$bin/llvm-strip" CFLAGS='-O2 -fPIC' ./configure --host=aarch64-linux-android --prefix="$prefix" --disable-shared --enable-static --disable-frontend
+          make -j "$(nproc)"
+          make install
+          test -s "$prefix/lib/libmp3lame.a"
+          cp COPYING "$NATIVE/notices/lame/"
+          cd ../ffmpeg-7.1.1
+          ./configure --target-os=android --arch=aarch64 --enable-cross-compile --sysroot="$toolchain/sysroot" --cc="$bin/aarch64-linux-android23-clang" --cxx="$bin/aarch64-linux-android23-clang++" --ar="$bin/llvm-ar" --nm="$bin/llvm-nm" --ranlib="$bin/llvm-ranlib" --strip="$bin/llvm-strip" --disable-doc --disable-debug --disable-network --disable-autodetect --disable-ffplay --disable-ffprobe --enable-static --disable-shared --enable-libmp3lame --enable-pic --extra-cflags="-I$prefix/include -fPIE" --extra-ldflags="-L$prefix/lib -pie -Wl,-z,max-page-size=16384"
+          make -j "$(nproc)" ffmpeg
+          install -m 755 ffmpeg "$PROJECT/app/src/main/jniLibs/arm64-v8a/libffmpeg_exec.so"
+          cp COPYING.* LICENSE.md "$NATIVE/notices/ffmpeg/"
+          cp "$NATIVE/src/lame.tar.gz" "$NATIVE/src/ffmpeg.tar.xz" "$GITHUB_WORKSPACE/.github/workflows/main.yml" "$NATIVE/notices/"
+      - name: Assemble and verify APK
+        run: |
+          cd "$PROJECT"
+          gradle --no-daemon :app:assembleDebug
+          apk="$PROJECT/app/build/outputs/apk/debug/app-debug.apk"
+          unzip -tq "$apk"
+          unzip -p "$apk" lib/arm64-v8a/libffmpeg_exec.so > "$NATIVE/packaged-ffmpeg"
+          cmp "$NATIVE/packaged-ffmpeg" "$PROJECT/app/src/main/jniLibs/arm64-v8a/libffmpeg_exec.so"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: music-tuner-apk
+          path: ${{ runner.temp }}/music-tuner/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: music-tuner-native-notices
+          path: ${{ runner.temp }}/music-tuner-native/notices/
+          if-no-files-found: error
